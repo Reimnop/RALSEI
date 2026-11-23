@@ -40,11 +40,13 @@ public static class TmpxReader
         var lineHeight = obj["lineHeight"]?.Get<float>() ?? 0f;
         var ascender = obj["ascender"]?.Get<float>() ?? 0f;
         var descender = obj["descender"]?.Get<float>() ?? 0f;
+        var spacingOffset = obj.TryGetValue("spacingOffset", out var spacingNode) ? spacingNode?.Get<float>() ?? 0f : 0f; // files from before it was added have none
         return new FontMetrics
         {
             LineHeight = lineHeight,
             Ascender = ascender,
-            Descender = descender
+            Descender = descender,
+            SpacingOffset = spacingOffset
         };
     }
     
@@ -82,7 +84,7 @@ public static class TmpxReader
     
     private static Dictionary<string, Sprite> ReadSpriteMap(SsbfArray arr)
     {
-        var sprites = new Dictionary<string, Sprite>();
+        var sprites = new Dictionary<string, Sprite>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in arr)
         {
             var entryObj = entry?.Get<SsbfObject>() ?? new SsbfObject();

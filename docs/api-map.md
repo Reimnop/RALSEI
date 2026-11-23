@@ -191,6 +191,8 @@ Namespaces `Ralsei.Core.Text` and `Ralsei.Core.Service`. Text is shaped on the C
 | Type | Members |
 |---|---|
 | `FontService : IDisposable, IFontResolver` | Ctor `(ResourceLoader, IRenderingFactory)`. `Shaper`, `AddFont(path, FontStyle)` (a `.tmpx` file from a resource source; uploads glyphs again), `AddFallbackChain(name, families)`, `GetFallbackNames(family)`, `GetFontChain(family, style)`, `GetGlobalShapeEntryBase(IFont)`, `Dispose()`. |
+| Sprites | Text can hold `<sprite=3>`, `<sprite name="x">` and `<sprite="asset" name="x">` (see `Tmpx/README.md`). They are found through the fallback chains like glyphs; `FontService` adds the `Sprites` font to the end of each of its own chains. |
+| Default font | Text with no font set is drawn with `NotoMono` (Noto Mono, 0.1 em tighter per character, bold from Noto Sans Bold, following a TextMeshPro font asset). `FontService` aliases `NotoMono` bold to `NotoSans-Bold`, and a font's `Metrics.SpacingOffset` is applied by the shaper. |
 | `TextShaper(FontService)` | `ShapedRichText ShapeText(text, defaultFontName, horizontalAlignment, verticalAlignment)` and an overload that fills a given `ShapedRichText`. |
 | `TextShaperExtension` | `ShapeText(this TextShaper, string text, Vector2 origin)` |
 | `ShapedRichText` | `List<ShapedTextGlyph> Glyphs` |

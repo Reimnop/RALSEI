@@ -1,5 +1,7 @@
-﻿using System.Globalization;
+﻿using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Numerics;
+using System.Text.RegularExpressions;
 using Tmpx.Common;
 using Tmpx.Parsing;
 
@@ -7,7 +9,7 @@ namespace Tmpx.Shaping;
 
 public delegate void ShapeEmitter(Matrix3x2 transform, Color color, IFont? font, int shapeEntryIndex);
 
-public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackChainRegistry, float unitsPerEm = 16f)
+public partial class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackChainRegistry, float unitsPerEm = 16f)
 {
     private enum Unit
     {
@@ -38,6 +40,19 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
         public required float Size { get; set; }
         public required GlyphTransform Transform { get; set; }
         public required Color? MarkColor { get; set; }
+
+        /// <summary>How far the glyph's mark rectangle reaches above and below the baseline; for a sprite, as far as the text's font would.</summary>
+        public required float Ascent { get; set; }
+        public required float Descent { get; set; }
+
+        /// <summary>Set for a sprite, which is drawn from several shapes, <see cref="Glyph"/> then being only its advance.</summary>
+        public ISprite? Sprite { get; set; }
+    }
+
+    private sealed class SpriteGlyph(ISprite sprite) : IGlyph
+    {
+        public float AdvanceWidth => sprite.AdvanceWidth;
+        public int ShapeEntryIndex => -1;
     }
 
     private class Line
@@ -148,8 +163,8 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
                         currentMarkColor = newColor;
                         runStartX = g.Position.X;
                         runEndX = g.Position.X + g.Glyph.AdvanceWidth * g.Size * g.Transform.ScaleX;
-                        runMinY = g.Position.Y + Math.Min(g.Font.Metrics.Descender * g.Size, g.Font.Metrics.Ascender * g.Size - line.DominantLineHeight);
-                        runMaxY = g.Position.Y + g.Font.Metrics.Ascender * g.Size;
+                        runMinY = g.Position.Y + Math.Min(g.Descent, g.Ascent - line.DominantLineHeight);
+                        runMaxY = g.Position.Y + g.Ascent;
                     }
                     else
                     {
@@ -159,8 +174,8 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
                 else if (g.MarkColor != null)
                 {
                     runEndX = g.Position.X + g.Glyph.AdvanceWidth * g.Size * g.Transform.ScaleX;
-                    runMinY = MathF.Min(runMinY, g.Position.Y + g.Font.Metrics.Descender * g.Size);
-                    runMaxY = MathF.Max(runMaxY, g.Position.Y + g.Font.Metrics.Ascender * g.Size);
+                    runMinY = MathF.Min(runMinY, g.Position.Y + g.Descent);
+                    runMaxY = MathF.Max(runMaxY, g.Position.Y + g.Ascent);
                 }
             }
 
@@ -174,6 +189,12 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
         {
             foreach (var g in line.Glyphs)
             {
+                if (g.Sprite is { } sprite)
+                {
+                    EmitSprite(g, sprite, emit);
+                    continue;
+                }
+
                 if (g.Glyph.ShapeEntryIndex < 0)
                     continue;
                 
@@ -226,45 +247,160 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
                 continue;
 
             var renderSize = size * smallCapsMultiplier;
-            
-            line.Glyphs.Add(new PendingGlyph
+
+            PlaceGlyph(
+                line, stack,
+                new PendingGlyph
+                {
+                    Position = new Vector2(line.CursorX, stack.CurrentVOffset),
+                    Color = color,
+                    Font = font,
+                    Glyph = glyph,
+                    Size = renderSize,
+                    Transform = stack.CurrentTransform,
+                    MarkColor = stack.CurrentMarkColor,
+                    Ascent = font.Metrics.Ascender * renderSize,
+                    Descent = font.Metrics.Descender * renderSize
+                },
+                font.Metrics.Ascender * size,
+                font.Metrics.Descender * size,
+                font.Metrics.LineHeight - (font.Metrics.Ascender - font.Metrics.Descender),
+                font.Metrics.SpacingOffset,
+                size);
+        }
+    }
+
+    /// <summary>Adds a sprite at the pen. TextMeshPro sizes it by the ascender of the text's own font, and it takes part in the line's
+    /// height like a glyph of that size.</summary>
+    private static void ShapeSprite(IFont spriteFont, ISprite sprite, Color color, StyleStateStack stack, Line line)
+    {
+        var textFont = stack.CurrentFont;
+        var size = stack.CurrentSize;
+        var spriteSize = size * textFont.Metrics.Ascender;
+
+        PlaceGlyph(
+            line, stack,
+            new PendingGlyph
             {
                 Position = new Vector2(line.CursorX, stack.CurrentVOffset),
                 Color = color,
-                Font = font,
-                Glyph = glyph,
-                Size = renderSize,
+                Font = spriteFont,
+                Glyph = new SpriteGlyph(sprite),
+                Size = spriteSize,
                 Transform = stack.CurrentTransform,
-                MarkColor = stack.CurrentMarkColor
-            });
-            line.MaxAscender = Math.Max(line.MaxAscender, font.Metrics.Ascender * size + stack.CurrentVOffset);
-            line.MinDescender = Math.Min(line.MinDescender, font.Metrics.Descender * size + stack.CurrentVOffset);
-            line.LastAlignment = stack.CurrentAlignment;
+                MarkColor = stack.CurrentMarkColor,
+                Ascent = textFont.Metrics.Ascender * size,
+                Descent = textFont.Metrics.Descender * size,
+                Sprite = sprite
+            },
+            sprite.Ascender * spriteSize,
+            sprite.Descender * spriteSize,
+            textFont.Metrics.LineHeight - (textFont.Metrics.Ascender - textFont.Metrics.Descender),
+            textFont.Metrics.SpacingOffset, // a sprite is spaced like the text it is in
+            size);
+    }
 
-            float advance;
-            if (stack.CurrentMSpace is { } mspace)
-            {
-                var monoAdvance = mspace / 2f - glyph.AdvanceWidth / 2f * renderSize; // center glyph in slot
-                line.Glyphs[^1].Position += new Vector2(monoAdvance, 0f);  // shift glyph position
-                advance = mspace + stack.CurrentCSpace;
-            }
-            else
-            {
-                advance = glyph.AdvanceWidth * renderSize * stack.CurrentTransform.ScaleX + stack.CurrentCSpace;
-            }
-            line.CursorX += advance;
+    /// <summary>Puts a glyph at the pen and moves the pen on. <paramref name="top"/> and <paramref name="bottom"/> are how far it reaches above and
+    /// below the baseline, for the line's height; <paramref name="lineGap"/> is the font's gap between lines, in ems of <paramref name="size"/>;
+    /// <paramref name="spacingOffset"/> is the font's spacing, in ems, which TextMeshPro scales by the font size rather than the glyph's.</summary>
+    private static void PlaceGlyph(Line line, StyleStateStack stack, PendingGlyph pending, float top, float bottom, float lineGap, float spacingOffset, float size)
+    {
+        var glyph = pending.Glyph;
 
-            if (stack.CurrentLineHeight is { } currentLineHeight)
-            {
-                line.DominantLineHeight = currentLineHeight;
-            }
-            else
-            {
-                var lineGap = font.Metrics.LineHeight - (font.Metrics.Ascender - font.Metrics.Descender);
-                line.DominantLineHeight = line.MaxAscender - line.MinDescender + lineGap * size;
-            }
+        line.Glyphs.Add(pending);
+        line.MaxAscender = Math.Max(line.MaxAscender, top + stack.CurrentVOffset);
+        line.MinDescender = Math.Min(line.MinDescender, bottom + stack.CurrentVOffset);
+        line.LastAlignment = stack.CurrentAlignment;
+
+        spacingOffset *= size;
+
+        float advance;
+        if (stack.CurrentMSpace is { } mspace)
+        {
+            var monoAdvance = mspace / 2f - glyph.AdvanceWidth / 2f * pending.Size; // center glyph in slot
+            pending.Position += new Vector2(monoAdvance, 0f);  // shift glyph position
+            advance = mspace + spacingOffset + stack.CurrentCSpace;
+        }
+        else
+        {
+            advance = glyph.AdvanceWidth * pending.Size * stack.CurrentTransform.ScaleX + spacingOffset + stack.CurrentCSpace;
+        }
+        line.CursorX += advance;
+
+        if (stack.CurrentLineHeight is { } currentLineHeight)
+        {
+            line.DominantLineHeight = currentLineHeight;
+        }
+        else
+        {
+            line.DominantLineHeight = line.MaxAscender - line.MinDescender + lineGap * size;
         }
     }
+
+    private static void EmitSprite(PendingGlyph g, ISprite sprite, ShapeEmitter emit)
+    {
+        var centerX = sprite.AdvanceWidth * 0.5f;
+        var centerY = (sprite.Ascender + sprite.Descender) * 0.5f;
+
+        var transform =
+            Matrix3x2.CreateTranslation(-centerX, -centerY)
+            * Matrix3x2.CreateRotation(g.Transform.Rotation)
+            * Matrix3x2.CreateTranslation(centerX, centerY)
+            * Matrix3x2.CreateScale(g.Size * g.Transform.ScaleX, g.Size)
+            * Matrix3x2.CreateTranslation(g.Position);
+
+        foreach (var shapeEntryIndex in sprite.ShapeEntryIndices)
+            emit(transform, g.Color, g.Font, shapeEntryIndex);
+    }
+
+    /// <summary>Finds the sprite that a <c>sprite</c> tag names: <c>&lt;sprite=3&gt;</c> by index, <c>&lt;sprite name="x"&gt;</c> by name, both in the
+    /// font's default sprite asset, or in another one with <c>&lt;sprite="asset" name="x"&gt;</c> / <c>&lt;sprite="asset" index=3&gt;</c>.</summary>
+    private static bool TryFindSprite(ParsedTag tag, IReadOnlyList<IFont> fontChain, [MaybeNullWhen(false)] out IFont font, [MaybeNullWhen(false)] out ISprite sprite)
+    {
+        font = null;
+        sprite = null;
+
+        // A quoted value names the asset, a bare one is the index
+        string? asset = null;
+        string? indexText = null;
+        if (tag.Value is not null)
+        {
+            if (SpriteAssetRegex().IsMatch(tag.Raw))
+                asset = tag.Value;
+            else
+                indexText = tag.Value;
+        }
+
+        string key;
+        if (tag.Attributes.TryGetValue("name", out var name) && !string.IsNullOrWhiteSpace(name))
+        {
+            key = SpriteKeys.ByName(asset, name);
+        }
+        else if ((tag.Attributes.TryGetValue("index", out var attributeIndex) ? attributeIndex : indexText) is { } text)
+        {
+            if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var index))
+                return false;
+            key = SpriteKeys.ByIndex(asset, index);
+        }
+        else
+        {
+            return false;
+        }
+
+        foreach (var candidate in fontChain)
+        {
+            if (candidate.TryGetSprite(key, out sprite))
+            {
+                font = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    [GeneratedRegex("""^<\s*sprite\s*=\s*["']""", RegexOptions.IgnoreCase)]
+    private static partial Regex SpriteAssetRegex();
 
     private bool ApplyTag(ParsedTag tag, StyleStateStack stack, Line line)
     {
@@ -345,6 +481,17 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
                     return false;
                 stack.PushFontName(tag.Value);
                 return true;
+            case "sprite":
+            {
+                if (tag.IsClosing)
+                    return true; // consumed, does nothing
+
+                if (!TryFindSprite(tag, stack.CurrentFontChain, out var spriteFont, out var sprite))
+                    return false;
+
+                ShapeSprite(spriteFont, sprite, GetSpriteColor(tag, stack), stack, line);
+                return true;
+            }
             case "material":
                 // bad material tag: consume and ignore
                 return true;
@@ -541,6 +688,21 @@ public class Shaper(IFontResolver resolver, FontFallbackChainRegistry fallbackCh
         }
     }
     
+    /// <summary>A sprite keeps its own colours, as in TextMeshPro, unless the tag says <c>tint=1</c> (then the text's colour multiplies them) or
+    /// gives a <c>color</c>. It follows the text's alpha.</summary>
+    private static Color GetSpriteColor(ParsedTag tag, StyleStateStack stack)
+    {
+        var current = stack.CurrentColor;
+
+        if (tag.Attributes.TryGetValue("color", out var colorText) && TryParseColor(colorText, out var color))
+            return new Color(color.R, color.G, color.B, Math.Min(color.A, current.A));
+
+        if (tag.Attributes.TryGetValue("tint", out var tint) && (tint == "1" || tint.Equals("true", StringComparison.OrdinalIgnoreCase)))
+            return current;
+
+        return new Color(255, 255, 255, current.A);
+    }
+
     private bool TryParseSize(string? value, float currentSize, out float size)
     {
         size = currentSize;

@@ -12,7 +12,7 @@ public class FontService : IDisposable, IFontResolver
     // Map from Tmpx IFont → FontInfo (holds GlobalShapeEntryBase for index remapping)
     private readonly Dictionary<IFont, FontInfo> infoByFont = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(string Name, FontStyle Style), IFont> fontByNameAndStyle = new();
-    private readonly FontFallbackChainRegistry fallbackChainRegistry = new("NotoSans");
+    private readonly FontFallbackChainRegistry fallbackChainRegistry = new("NotoMono"); // what text with no font set is drawn with
 
     private readonly ResourceLoader resourceLoader;
     private readonly IRenderingFactory renderingFactory;
@@ -50,26 +50,31 @@ public class FontService : IDisposable, IFontResolver
         LoadFont("Fonts/Hellovetica-BoldItalic.tmpx", FontStyle.Bold | FontStyle.Italic);
         
         var notoMono = LoadFont("Fonts/NotoMono-Regular.tmpx", FontStyle.Regular);
-        LoadFont("Fonts/NotoMono-Bold.tmpx", FontStyle.Bold);
         LoadFont("Fonts/NotoMono-Italic.tmpx", FontStyle.Italic);
         LoadFont("Fonts/NotoMono-BoldItalic.tmpx", FontStyle.Bold | FontStyle.Italic);
         
         var notoSans = LoadFont("Fonts/NotoSans-Regular.tmpx", FontStyle.Regular);
-        LoadFont("Fonts/NotoSans-Bold.tmpx", FontStyle.Bold);
+        var notoSansBold = LoadFont("Fonts/NotoSans-Bold.tmpx", FontStyle.Bold);
         LoadFont("Fonts/NotoSans-Italic.tmpx", FontStyle.Italic);
         LoadFont("Fonts/NotoSans-BoldItalic.tmpx", FontStyle.Bold | FontStyle.Italic);
         
+        // The Noto Mono font asset that this follows has no bold of its own, and points bold at Noto Sans Bold
+        AliasFont(notoMono, FontStyle.Bold, notoSansBold);
+
         var arialuni = LoadFont("Fonts/Arialuni-Regular.tmpx", FontStyle.Regular);
         var seguisym = LoadFont("Fonts/Seguisym-Regular.tmpx", FontStyle.Regular);
         var code2000 = LoadFont("Fonts/Code2000-Regular.tmpx", FontStyle.Regular);
 
-        RegisterFontChain("NotoSans", [notoSans, arialuni, seguisym, code2000]);
-        RegisterFontChain("NotoMono", [notoMono, arialuni, seguisym, code2000]);
-        RegisterFontChain("LiberationSans", [liberationSans, arialuni, seguisym, code2000]);
-        RegisterFontChain("MajorMonoDisplay", [majorMonoDisplay, arialuni, seguisym, code2000]);
-        RegisterFontChain("PoorStory", [poorStory, arialuni, seguisym, code2000]);
-        RegisterFontChain("Hellovetica", [hellovetica, arialuni, seguisym, code2000]);
-        RegisterFontChain("Inconsolata", [inconsolata, arialuni, seguisym, code2000]);
+        // Holds the sprites of the sprite tag and no glyphs; last so that it never gets in the way of a character
+        var sprites = LoadFont("Fonts/Sprites-Regular.tmpx", FontStyle.Regular);
+
+        RegisterFontChain("NotoSans", [notoSans, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("NotoMono", [notoMono, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("LiberationSans", [liberationSans, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("MajorMonoDisplay", [majorMonoDisplay, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("PoorStory", [poorStory, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("Hellovetica", [hellovetica, arialuni, seguisym, code2000, sprites]);
+        RegisterFontChain("Inconsolata", [inconsolata, arialuni, seguisym, code2000, sprites]);
 
         BuildAndUploadBuffers();
         
@@ -145,6 +150,10 @@ public class FontService : IDisposable, IFontResolver
         fontByNameAndStyle[(font.FamilyName.ToLowerInvariant().Trim(), style)] = font;
         return info;
     }
+
+    /// <summary>Makes <paramref name="target"/> the font of <paramref name="family"/> for <paramref name="style"/>.</summary>
+    private void AliasFont(FontInfo family, FontStyle style, FontInfo target)
+        => fontByNameAndStyle[(family.Name.ToLowerInvariant().Trim(), style)] = target.Font;
 
     private void RegisterFontChain(string name, IReadOnlyList<FontInfo> fonts)
     {

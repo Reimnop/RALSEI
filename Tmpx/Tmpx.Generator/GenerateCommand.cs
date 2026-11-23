@@ -8,7 +8,7 @@ using Glyph = Tmpx.Common.Glyph;
 namespace Tmpx.Generator;
 
 [CliCommand(
-    Description = "Generates a TMPX font file from a FreeType-compatible font file.",
+    Description = "Generates a TMPX font file from a FreeType-compatible font file. Use the 'sprites' command for a sprite font.",
     ShortFormAutoGenerate = CliNameAutoGenerate.None)]
 public class GenerateCommand
 {
@@ -42,6 +42,36 @@ public class GenerateCommand
         Alias = "fi",
         Required = false)]
     public bool FakeItalic { get; set; }
+
+    [CliOption(
+        Description = "How far the glyphs lean when made italic, as sideways distance per unit of height. " +
+                      "Makes the glyphs italic by itself; defaults to 0.21 with fake-italic. TextMeshPro's is 0.35.",
+        Name = "italic-shear",
+        Alias = "is",
+        Required = false)]
+    public float? ItalicShear { get; set; }
+
+    [CliOption(
+        Description = "Set to the padding of the TextMeshPro font asset (in ems; 8 / 108 for a 108 point font with a padding of 8) to lean glyphs as " +
+                      "TextMeshPro does: about the middle of each glyph's quad, which is shifted sideways by half its height times the shear, " +
+                      "rather than about the baseline.",
+        Name = "italic-padding",
+        Alias = "ip",
+        Required = false)]
+    public float ItalicPadding { get; set; }
+
+    [CliOption(
+        Description = "Added to the advance of every glyph, in ems (negative to tighten). TextMeshPro's normal spacing offset, in hundredths of an em.",
+        Name = "spacing-offset",
+        Alias = "so",
+        Required = false)]
+    public float SpacingOffset { get; set; }
+
+    [CliOption(
+        Description = "Write the file without compression (for platforms without Brotli).",
+        Name = "raw",
+        Required = false)]
+    public bool Raw { get; set; }
     
     [CliOption(
         Description = "Whether to embolden the glyphs.",
@@ -99,18 +129,19 @@ public class GenerateCommand
             
             var outline = glyph.Outline;
             
-            if (FakeItalic)
+            var shear = ItalicShear ?? (FakeItalic ? 0.21f : 0f);
+            if (shear != 0f)
             {
                 outline.Transform(new FTMatrix
                 {
                     XX = Fixed16Dot16.FromSingle(1f),
-                    XY = Fixed16Dot16.FromSingle(0.21f),
+                    XY = Fixed16Dot16.FromSingle(shear),
                     YX = Fixed16Dot16.FromSingle(0f),
                     YY = Fixed16Dot16.FromSingle(1f)
                 });
             }
             
-            if (FakeBold)
+            if (FakeBold && outline.ContoursCount > 0) // FreeType refuses to embolden an empty outline, such as a space
             {
                 outline.Embolden(Fixed26Dot6.FromRawValue((int)(unitsPerEm * 0.03f)));
             }
@@ -139,6 +170,24 @@ public class GenerateCommand
             }
             
             var glyphCurves = CurveExtractor.FromOutline(outline, unitsPerEm);
+
+            // Leans about the middle of the glyph's quad, as TextMeshPro does, rather than about the baseline: the quad, which includes the
+            // padding of the font asset, is shifted sideways by half its height times the shear. After emboldening, which makes it bigger.
+            if (shear != 0f && ItalicPadding > 0f)
+            {
+                var shift = -shear * ((max.Y - min.Y) + 2f * ItalicPadding) * 0.5f;
+                for (var i = 0; i < glyphCurves.Count; i++)
+                {
+                    var curve = glyphCurves[i];
+                    curve.P0.X += shift;
+                    curve.P1.X += shift;
+                    curve.P2.X += shift;
+                    glyphCurves[i] = curve;
+                }
+
+                min.X += shift;
+                max.X += shift;
+            }
             BandAccelerator.Process(
                 glyphCurves, 
                 min, max, 
@@ -166,6 +215,7 @@ public class GenerateCommand
                 Ascender = face.Ascender / unitsPerEm,
                 Descender = face.Descender / unitsPerEm,
                 LineHeight = face.Height / unitsPerEm,
+                SpacingOffset = SpacingOffset
             },
             GlyphMap = glyphMap,
             Curves = glyphPacker.Curves.ToArray(),
@@ -177,6 +227,6 @@ public class GenerateCommand
         var obj = TmpxWriter.Write(font);
 
         using var stream = File.Create(OutputPath);
-        SsbfDocument.Save(stream, obj, true, true);
+        SsbfDocument.Save(stream, obj, !Raw, true);
     }
 }

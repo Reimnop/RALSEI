@@ -28,7 +28,8 @@ public static class TmpxWriter
         {
             ["lineHeight"] = metrics.LineHeight,
             ["ascender"] = metrics.Ascender,
-            ["descender"] = metrics.Descender
+            ["descender"] = metrics.Descender,
+            ["spacingOffset"] = metrics.SpacingOffset
         };
         return obj;
     }

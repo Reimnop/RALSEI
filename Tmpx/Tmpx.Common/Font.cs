@@ -10,7 +10,7 @@ public class Font : IFont
     public FontMetrics Metrics { get; set; } = new();
     IFontMetrics IFont.Metrics => Metrics;
     
-    public Dictionary<string, Sprite> SpriteMap { get; set; } = new();
+    public Dictionary<string, Sprite> SpriteMap { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<char, Glyph> GlyphMap { get; set; } = new();
     public Dictionary<(char, char), float> Kerning { get; set; } = new();
     
