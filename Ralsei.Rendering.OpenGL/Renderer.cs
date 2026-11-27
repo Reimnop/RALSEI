@@ -31,6 +31,7 @@ internal class Renderer : IRenderer, IDisposable
     
     private readonly record struct MeshLifecycleCommand(int Id, LifecycleCommandType Type, (Vertex[] Vertices, int[] Indices)? Data = null);
     private readonly record struct TextLifecycleCommand(int Id, LifecycleCommandType Type, RenderGlyph[]? Data = null);
+    private readonly record struct VectorLifecycleCommand(int Id, LifecycleCommandType Type, VectorData? Data = null);
     private readonly record struct TextureLifecycleCommand(int Id, LifecycleCommandType Type, (int Width, int Height, byte[] Rgba8PixelData, TextureSampling Sampling)? Data = null);
     
     private struct MeshInfo
@@ -128,10 +129,13 @@ internal class Renderer : IRenderer, IDisposable
     
     private readonly int programHandle;
 
-    private readonly int curveSsboHandle;
-    private readonly int curveIndexSsboHandle;
-    private readonly int bandEntrySsboHandle;
-    private readonly int shapeEntrySsboHandle;
+    // The shapes of the vectors texts are drawn with, each vector in a range of each (see VectorStore); grown as needed
+    private int curveSsboHandle;
+    private int curveIndexSsboHandle;
+    private int bandEntrySsboHandle;
+    private int shapeEntrySsboHandle;
+    private readonly int[] vectorBufferBytes = new int[4];
+    private readonly VectorStore vectorStore = new();
     private readonly int viewportSizeUniformLocation, drawBaseUniformLocation;
     
     private Vector2i currentFboSize;
@@ -164,9 +168,9 @@ internal class Renderer : IRenderer, IDisposable
     
     private readonly Queue<MeshLifecycleCommand> meshLifecycleCommands = [];
     private readonly Queue<TextLifecycleCommand> textLifecycleCommands = [];
+    private readonly Queue<VectorLifecycleCommand> vectorLifecycleCommands = [];
     private readonly Queue<TextureLifecycleCommand> textureLifecycleCommands = [];
     
-    private bool fontBuffersDirty = true;
 
     private readonly ResourceMirror resources;
     private bool disposed;
@@ -268,7 +272,7 @@ internal class Renderer : IRenderer, IDisposable
             viewportSizeUniformLocation = GL.GetUniformLocation(programHandle, "uViewportSize");
             drawBaseUniformLocation = GL.GetUniformLocation(programHandle, "uDrawBase");
 
-            // Filled lazily by UpdateFontData
+            // Given storage by UpdateVectorData
             curveSsboHandle = GL.CreateBuffer();
             curveIndexSsboHandle = GL.CreateBuffer();
             bandEntrySsboHandle = GL.CreateBuffer();
@@ -305,8 +309,9 @@ internal class Renderer : IRenderer, IDisposable
 
         #endregion
         
-        // The mirror starts with everything that exists and hears of the rest as frames are drawn
-        resources.FontBuffersUpdated += OnFontBuffersUpdated;
+        // The mirror hears of a resource when a frame draws it (see ResourceMirror.Pull)
+        resources.Vectors.ItemInserted += OnVectorInserted;
+        resources.Vectors.ItemRemoved += OnVectorRemoved;
         resources.Meshes.ItemInserted += OnMeshInserted;
         resources.Meshes.ItemRemoved += OnMeshRemoved;
         resources.Textures.ItemInserted += OnTextureInserted;
@@ -324,7 +329,8 @@ internal class Renderer : IRenderer, IDisposable
 
         logger.LogInformation("Disposing OpenGL renderer");
         
-        resources.FontBuffersUpdated -= OnFontBuffersUpdated;
+        resources.Vectors.ItemInserted -= OnVectorInserted;
+        resources.Vectors.ItemRemoved -= OnVectorRemoved;
         resources.Meshes.ItemInserted -= OnMeshInserted;
         resources.Meshes.ItemRemoved -= OnMeshRemoved;
         resources.Textures.ItemInserted -= OnTextureInserted;
@@ -393,9 +399,14 @@ internal class Renderer : IRenderer, IDisposable
         passTextures.Clear();
     }
 
-    private void OnFontBuffersUpdated(object? sender, EventArgs e)
+    private void OnVectorInserted(object? sender, ObservableSparseSetEventArgs<VectorData> e)
     {
-        fontBuffersDirty = true;
+        vectorLifecycleCommands.Enqueue(new VectorLifecycleCommand(e.Id, LifecycleCommandType.Create, e.Item));
+    }
+
+    private void OnVectorRemoved(object? sender, ObservableSparseSetEventArgs<VectorData> e)
+    {
+        vectorLifecycleCommands.Enqueue(new VectorLifecycleCommand(e.Id, LifecycleCommandType.Destroy));
     }
     
     private void OnTextInserted(object? sender, ObservableSparseSetEventArgs<Text> e)
@@ -434,6 +445,7 @@ internal class Renderer : IRenderer, IDisposable
             return;
 
         resources.Apply(drawDataProvider.ResourceVersion);
+        resources.Pull(drawDataProvider, primitive.GlyphMeshHandle);
 
         var renderSize = surface.RenderSize;
 
@@ -1059,7 +1071,7 @@ internal class Renderer : IRenderer, IDisposable
     {
         UpdateMeshData();
         UpdateTextureData();
-        UpdateFontData();
+        UpdateVectorData();
         UpdateTextData();
         UpdateFboData(size);
     }
@@ -1240,45 +1252,67 @@ internal class Renderer : IRenderer, IDisposable
         return false;
     }
 
-    private void UpdateFontData()
+    // Places the vectors that are new in the buffers of shapes, and gives back the ranges of the ones that went (before the texts, which name their shapes)
+    private void UpdateVectorData()
     {
-        if (!fontBuffersDirty)
-            return;
-
-        fontBuffersDirty = false;
-        
-        var curves = resources.FontCurves.AsSpan();
-        var curveIndices = resources.FontCurveIndices.AsSpan();
-        var bandEntries = resources.FontBandEntries.AsSpan();
-        
-        var shapeEntries = resources.FontShapeEntries;
-        var gpuShapeEntries = shapeEntries.Select(x => new GpuShapeEntry
+        while (vectorLifecycleCommands.TryDequeue(out var command))
         {
-            HorizontalBandEntryBaseIndex = x.HorizontalBandEntryBaseIndex,
-            HorizontalBandEntryCount = x.HorizontalBandEntryCount,
-            HorizontalBandScale = x.HorizontalBandScale,
-            HorizontalBandOffset = x.HorizontalBandOffset,
-            VerticalBandEntryBaseIndex = x.VerticalBandEntryBaseIndex,
-            VerticalBandEntryCount = x.VerticalBandEntryCount,
-            VerticalBandScale = x.VerticalBandScale,
-            VerticalBandOffset = x.VerticalBandOffset,
-            Min = x.Min,
-            Max = x.Max,
-            Color = x.Color
-        }).ToArray();
-        
-        GL.NamedBufferData(curveSsboHandle, curves.Length * Unsafe.SizeOf<QuadraticCurve>(), curves, BufferUsage.DynamicDraw);
-        GL.NamedBufferData(curveIndexSsboHandle, curveIndices.Length * sizeof(int), curveIndices, BufferUsage.DynamicDraw);
-        GL.NamedBufferData(bandEntrySsboHandle, bandEntries.Length * Unsafe.SizeOf<BandEntry>(), bandEntries, BufferUsage.DynamicDraw);
-        GL.NamedBufferData(shapeEntrySsboHandle, gpuShapeEntries.Length * Unsafe.SizeOf<GpuShapeEntry>(), gpuShapeEntries, BufferUsage.DynamicDraw);
-        
-        logger.LogInformation(
-            "Font buffers updated, registered {Curves} curves, {CurveIndices} curve indices, {Bands} band entries, {Shapes} shape entries",
-            resources.FontCurves.Length,
-            resources.FontCurveIndices.Length,
-            resources.FontBandEntries.Length,
-            resources.FontShapeEntries.Length);
+            if (command.Type == LifecycleCommandType.Destroy)
+            {
+                vectorStore.Free(command.Id);
+                continue;
+            }
+
+            var vector = command.Data;
+            Debug.Assert(vector != null);
+            var placed = vectorStore.Place(command.Id, vector);
+
+            Upload(ref curveSsboHandle, VectorBuffer.Curves, placed.CurveOffset, placed.Curves);
+            Upload(ref curveIndexSsboHandle, VectorBuffer.CurveIndices, placed.CurveIndexOffset, placed.CurveIndices);
+            Upload(ref bandEntrySsboHandle, VectorBuffer.BandEntries, placed.BandEntryOffset, placed.BandEntries);
+            Upload(ref shapeEntrySsboHandle, VectorBuffer.ShapeEntries, placed.ShapeEntryOffset, placed.ShapeEntries.Select((x, i) => ToGpu(x, placed.Fills[i])).ToArray());
+        }
+
+        return;
+
+        // Grows the buffer (keeping what is in it) to the room the store has given out, then puts the data in its range
+        void Upload<T>(ref int handle, VectorBuffer buffer, int offset, T[] data) where T : unmanaged
+        {
+            var size = Unsafe.SizeOf<T>();
+            var needed = vectorStore.Capacity(buffer) * size;
+            ref var bytes = ref vectorBufferBytes[(int) buffer];
+            if (bytes < needed)
+            {
+                var grown = GL.CreateBuffer();
+                GL.NamedBufferData(grown, needed, IntPtr.Zero, BufferUsage.DynamicDraw);
+                if (bytes > 0)
+                    GL.CopyNamedBufferSubData(handle, grown, IntPtr.Zero, IntPtr.Zero, bytes);
+                GL.DeleteBuffer(handle);
+                handle = grown;
+                logger.LogInformation("Vector buffer {Buffer} reallocated from {Old} to {New} bytes", buffer, bytes, needed);
+                bytes = needed;
+            }
+
+            if (data.Length > 0)
+                GL.NamedBufferSubData(handle, offset * size, data.Length * size, data);
+        }
     }
+
+    private static GpuShapeEntry ToGpu(Tmpx.Common.ShapeEntry x, ShapeFill fill) => new()
+    {
+        HorizontalBandEntryBaseIndex = x.HorizontalBandEntryBaseIndex,
+        HorizontalBandEntryCount = x.HorizontalBandEntryCount,
+        HorizontalBandScale = x.HorizontalBandScale,
+        HorizontalBandOffset = x.HorizontalBandOffset,
+        VerticalBandEntryBaseIndex = x.VerticalBandEntryBaseIndex,
+        VerticalBandEntryCount = x.VerticalBandEntryCount,
+        VerticalBandScale = x.VerticalBandScale,
+        VerticalBandOffset = x.VerticalBandOffset,
+        Min = x.Min,
+        Max = x.Max,
+        Color = x.Color,
+        Flags = fill == ShapeFill.EvenOdd ? 1u : 0u
+    };
 
     private void UpdateTextData()
     {
@@ -1295,7 +1329,7 @@ internal class Renderer : IRenderer, IDisposable
                     {
                         Color = x.Color,
                         Transform = x.Transform,
-                        ShapeEntryIndex = x.ShapeEntryIndex,
+                        ShapeEntryIndex = vectorStore.ShapeEntryIndex(x),
                     }).ToArray();
 
                     var glyphAlloc = glyphBufferAllocator.Allocate(renderGlyphs.Length, (oldCapacity, newCapacity) =>

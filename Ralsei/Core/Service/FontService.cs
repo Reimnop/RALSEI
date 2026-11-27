@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Ralsei.Core.Text;
 using Ralsei.Rendering;
+using Ralsei.Rendering.Handle;
 using SimpleStructuredBinaryFormat;
 using Tmpx.Common;
 using Tmpx.Shaping;
@@ -9,8 +10,10 @@ namespace Ralsei.Core.Service;
 
 public class FontService : IDisposable, IFontResolver
 {
-    // Map from Tmpx IFont → FontInfo (holds GlobalShapeEntryBase for index remapping)
+    // Map from Tmpx IFont → FontInfo (holds the vector the font's glyphs are shapes of)
     private readonly Dictionary<IFont, FontInfo> infoByFont = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, FontInfo> infoByVector = new();
+    private readonly Lock gate = new();
     private readonly Dictionary<(string Name, FontStyle Style), IFont> fontByNameAndStyle = new();
     private readonly FontFallbackChainRegistry fallbackChainRegistry = new("NotoMono"); // what text with no font set is drawn with
 
@@ -18,6 +21,24 @@ public class FontService : IDisposable, IFontResolver
     private readonly IRenderingFactory renderingFactory;
 
     public Shaper Shaper { get; }
+
+    /// <summary>The box around the ink of a glyph, in em units: the glyph's <see cref="ShapedTextGlyph.Vector"/> and <see cref="ShapedTextGlyph.ShapeIndex"/>.</summary>
+    public bool TryGetGlyphBounds(VectorHandle vector, int shapeIndex, out System.Numerics.Vector2 min, out System.Numerics.Vector2 max)
+    {
+        FontInfo? info;
+        lock (gate)
+            infoByVector.TryGetValue(vector.Id, out info);
+
+        if (info is not null && shapeIndex >= 0 && shapeIndex < info.Font.ShapeEntries.Length)
+        {
+            min = info.Font.ShapeEntries[shapeIndex].Min;
+            max = info.Font.ShapeEntries[shapeIndex].Max;
+            return true;
+        }
+
+        min = max = default;
+        return false;
+    }
 
     public FontService(ResourceLoader resourceLoader, IRenderingFactory renderingFactory)
     {
@@ -76,18 +97,11 @@ public class FontService : IDisposable, IFontResolver
         RegisterFontChain("Hellovetica", [hellovetica, arialuni, seguisym, code2000, sprites]);
         RegisterFontChain("Inconsolata", [inconsolata, arialuni, seguisym, code2000, sprites]);
 
-        BuildAndUploadBuffers();
-        
         Shaper = new Shaper(this, fallbackChainRegistry);
     }
     
-    /// <summary>Adds a font from a <c>.tmpx</c> file in a resource source and uploads the glyphs again. Existing fonts keep their places, so earlier text still draws.</summary>
-    public FontInfo AddFont(string path, FontStyle style)
-    {
-        var info = LoadFont(path, style);
-        BuildAndUploadBuffers();
-        return infoByFont[info.Font];
-    }
+    /// <summary>Adds a font from a <c>.tmpx</c> file in a resource source: its glyphs are a vector of their own, and the fonts there were are not touched.</summary>
+    public FontInfo AddFont(string path, FontStyle style) => LoadFont(path, style);
 
     /// <summary>Makes <paramref name="name"/> a font family that is drawn with the first of the families <paramref name="familyNames"/> that has the glyph.</summary>
     public void AddFallbackChain(string name, IEnumerable<string> familyNames)
@@ -97,24 +111,28 @@ public class FontService : IDisposable, IFontResolver
     public IReadOnlyList<string> GetFallbackNames(string family)
         => fallbackChainRegistry.GetFontNames(family).ToList();
 
-    /// <summary>The fonts a family is made of, in the order their glyphs are looked for, each with where its glyphs begin in the renderer's buffers.</summary>
-    public IReadOnlyList<(IFont Font, int ShapeEntryBase)> GetFontChain(string family, FontStyle style)
+    /// <summary>The fonts a family is made of, in the order their glyphs are looked for, each with the vector its glyphs are shapes of.</summary>
+    public IReadOnlyList<(IFont Font, VectorHandle Vector)> GetFontChain(string family, FontStyle style)
     {
-        var chain = new List<(IFont, int)>();
+        var chain = new List<(IFont, VectorHandle)>();
         foreach (var name in fallbackChainRegistry.GetFontNames(family))
         {
             if (((IFontResolver)this).TryResolve(name, style, out var font) || ((IFontResolver)this).TryResolve(name, FontStyle.Regular, out font))
-                chain.Add((font, GetGlobalShapeEntryBase(font)));
+                chain.Add((font, GetVector(font)));
         }
 
         return chain;
     }
 
-    public int GetGlobalShapeEntryBase(IFont font)
+    /// <summary>The vector a font's glyphs are shapes of.</summary>
+    public VectorHandle GetVector(IFont font)
     {
-        if (!infoByFont.TryGetValue(font, out var info))
-            throw new ArgumentException("Unknown font, not registered with FontService", nameof(font));
-        return info.GlobalShapeEntryBase;
+        lock (gate)
+        {
+            if (!infoByFont.TryGetValue(font, out var info))
+                throw new ArgumentException("Unknown font, not registered with FontService", nameof(font));
+            return info.Vector;
+        }
     }
 
     bool IFontResolver.TryResolve(string name, FontStyle style, [MaybeNullWhen(false)] out IFont font)
@@ -125,10 +143,13 @@ public class FontService : IDisposable, IFontResolver
         if (name.EndsWith("sdf"))
             name = name[..^3].Trim();
 
-        if (fontByNameAndStyle.TryGetValue((name, style), out var font_))
+        lock (gate)
         {
-            font = font_;
-            return true;
+            if (fontByNameAndStyle.TryGetValue((name, style), out var font_))
+            {
+                font = font_;
+                return true;
+            }
         }
         
         return false;
@@ -144,112 +165,39 @@ public class FontService : IDisposable, IFontResolver
 
         var font = TmpxReader.Read(root);
         
-        // GlobalShapeEntryBase is 0 here; BuildAndUploadBuffers will overwrite it.
-        var info = new FontInfo(font.FamilyName, style, font, globalShapeEntryBase: 0);
-        infoByFont[font] = info;
-        fontByNameAndStyle[(font.FamilyName.ToLowerInvariant().Trim(), style)] = font;
+        // Its glyphs are made into a vector at once, but a renderer only places it in its buffers when it draws text in it
+        var vector = renderingFactory.CreateVector(font.Curves, font.CurveIndices, font.BandEntries, font.ShapeEntries);
+        var info = new FontInfo(font.FamilyName, style, font, vector);
+        lock (gate)
+        {
+            infoByFont[font] = info;
+            infoByVector[vector.Id] = info;
+            fontByNameAndStyle[(font.FamilyName.ToLowerInvariant().Trim(), style)] = font;
+        }
+
         return info;
     }
 
     /// <summary>Makes <paramref name="target"/> the font of <paramref name="family"/> for <paramref name="style"/>.</summary>
     private void AliasFont(FontInfo family, FontStyle style, FontInfo target)
-        => fontByNameAndStyle[(family.Name.ToLowerInvariant().Trim(), style)] = target.Font;
+    {
+        lock (gate)
+            fontByNameAndStyle[(family.Name.ToLowerInvariant().Trim(), style)] = target.Font;
+    }
 
     private void RegisterFontChain(string name, IReadOnlyList<FontInfo> fonts)
     {
         fallbackChainRegistry.RegisterFallbackChain(name, fonts.Select(x => x.Name).ToArray());
     }
 
-    private void BuildAndUploadBuffers()
-    {
-        // Concatenate the four per-font buffers into four global arrays, recording each font's base offset to remap indices later.
-
-        var allFonts = infoByFont.Values.ToList(); // insertion order
-
-        var curveBase = 0;
-        var curveIndexBase = 0;
-        var bandEntryBase = 0;
-        var shapeEntryBase = 0;
-
-        foreach (var info in allFonts)
-        {
-            // Patch the GlobalShapeEntryBase in place.
-            // FontInfo is a reference type so we re-create it with the correct base.
-            var patched = new FontInfo(info.Name, info.Style, info.Font, shapeEntryBase);
-            infoByFont[info.Font] = patched;
-
-            curveBase += info.Font.Curves.Length;
-            curveIndexBase += info.Font.CurveIndices.Length;
-            bandEntryBase += info.Font.BandEntries.Length;
-            shapeEntryBase += info.Font.ShapeEntries.Length;
-        }
-
-        var globalCurves       = new QuadraticCurve[curveBase];
-        var globalCurveIndices = new int[curveIndexBase];
-        var globalBandEntries  = new BandEntry[bandEntryBase];
-        var globalShapeEntries = new ShapeEntry[shapeEntryBase];
-
-        // Second pass: fill the global buffers, adjusting intra-font indices
-        var curveOff = 0;
-        var curveIndexOff = 0;
-        var bandEntryOff = 0;
-        var shapeEntryOff = 0;
-
-        foreach (var originalInfo in allFonts)
-        {
-            var info = infoByFont[originalInfo.Font]; // pick up the patched version
-            var font = info.Font;
-
-            font.Curves.CopyTo(globalCurves, curveOff);
-
-            // CurveIndices: each index is a local curve index, add curveOff
-            for (var i = 0; i < font.CurveIndices.Length; i++)
-                globalCurveIndices[curveIndexOff + i] = font.CurveIndices[i] + curveOff;
-
-            // BandEntries: each entry's CurveIndexBaseIndex is local, add curveIndexOff
-            for (var i = 0; i < font.BandEntries.Length; i++)
-            {
-                var be = font.BandEntries[i];
-                globalBandEntries[bandEntryOff + i] = new BandEntry
-                {
-                    CurveIndexBaseIndex = be.CurveIndexBaseIndex + curveIndexOff,
-                    CurveIndexCount     = be.CurveIndexCount,
-                };
-            }
-
-            // ShapeEntries: horizontal/vertical band base indices are local, add bandEntryOff
-            for (var i = 0; i < font.ShapeEntries.Length; i++)
-            {
-                var se = font.ShapeEntries[i];
-                globalShapeEntries[shapeEntryOff + i] = new ShapeEntry
-                {
-                    HorizontalBandEntryBaseIndex = se.HorizontalBandEntryBaseIndex + bandEntryOff,
-                    HorizontalBandEntryCount     = se.HorizontalBandEntryCount,
-                    HorizontalBandScale          = se.HorizontalBandScale,
-                    HorizontalBandOffset         = se.HorizontalBandOffset,
-
-                    VerticalBandEntryBaseIndex   = se.VerticalBandEntryBaseIndex + bandEntryOff,
-                    VerticalBandEntryCount       = se.VerticalBandEntryCount,
-                    VerticalBandScale            = se.VerticalBandScale,
-                    VerticalBandOffset           = se.VerticalBandOffset,
-
-                    Min   = se.Min,
-                    Max   = se.Max,
-                    Color = se.Color,
-                };
-            }
-
-            curveOff      += font.Curves.Length;
-            curveIndexOff += font.CurveIndices.Length;
-            bandEntryOff  += font.BandEntries.Length;
-            shapeEntryOff += font.ShapeEntries.Length;
-        }
-
-        renderingFactory.SetFontBuffers(globalCurves, globalCurveIndices, globalBandEntries, globalShapeEntries);
-    }
-
     public void Dispose()
     {
-        renderingFactory.SetFontBuffers([], [], [], []);
+        lock (gate)
+        {
+            foreach (var info in infoByFont.Values)
+                renderingFactory.DestroyVector(info.Vector);
+            infoByFont.Clear();
+            infoByVector.Clear();
+        }
     }
 }

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
@@ -29,6 +29,7 @@ internal class Renderer : IRenderer, IDisposable
     
     private readonly record struct MeshLifecycleCommand(int Id, LifecycleCommandType Type, (Vertex[] Vertices, int[] Indices)? Data = null);
     private readonly record struct TextLifecycleCommand(int Id, LifecycleCommandType Type, RenderGlyph[]? Data = null);
+    private readonly record struct VectorLifecycleCommand(int Id, LifecycleCommandType Type, VectorData? Data = null);
     private readonly record struct TextureLifecycleCommand(int Id, LifecycleCommandType Type, (int Width, int Height, byte[] Rgba8PixelData, TextureSampling Sampling)? Data = null);
     
     private const int MsaaSamples = 4;
@@ -60,6 +61,75 @@ internal class Renderer : IRenderer, IDisposable
 
         /// <summary>The glyphs, which are put in the instance buffer with the text's draw.</summary>
         public RenderGlyph[]? Glyphs;
+
+        /// <summary>The index of each glyph's shape in the shape texture (-1 for a mark rectangle).</summary>
+        public int[]? ShapeEntries;
+    }
+
+    /// <summary>
+    /// One of the four buffers of shapes, as a texture (GL ES has no storage buffers): <see cref="FontTextureWidth"/> texels a row, an item
+    /// taking a few texels. What is in it is kept here too, as an immutable texture can not grow: a bigger one is made and given all of it, and
+    /// otherwise only the rows that changed are uploaded.
+    /// </summary>
+    private sealed class DataTexture(SizedInternalFormat format, PixelFormat pixelFormat, PixelType pixelType, int texelBytes, int texelsPerItem)
+    {
+        private byte[] data = [];
+        private int rows;
+        private int dirtyFrom = int.MaxValue, dirtyTo = -1;
+
+        public int Handle { get; private set; }
+
+        private int RowBytes => FontTextureWidth * texelBytes;
+
+        /// <summary>Puts items at <paramref name="itemOffset"/>, making room for <paramref name="capacity"/> items.</summary>
+        public void Write(int capacity, int itemOffset, ReadOnlySpan<byte> items)
+        {
+            var neededRows = Math.Max(1, (capacity * texelsPerItem + FontTextureWidth - 1) / FontTextureWidth);
+            if (neededRows > rows)
+            {
+                Array.Resize(ref data, neededRows * RowBytes);
+                if (Handle != 0)
+                    GL.DeleteTexture(Handle);
+
+                Handle = GL.GenTexture();
+                GL.BindTexture(TextureTarget.Texture2D, Handle);
+                GL.TexStorage2D(TextureTarget.Texture2D, 1, format, FontTextureWidth, neededRows);
+                GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int) TextureMinFilter.Nearest);
+                GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int) TextureMagFilter.Nearest);
+                rows = neededRows;
+                dirtyFrom = 0;
+                dirtyTo = rows - 1;
+            }
+
+            if (items.Length == 0)
+                return;
+
+            var start = itemOffset * texelsPerItem * texelBytes;
+            items.CopyTo(data.AsSpan(start));
+            dirtyFrom = Math.Min(dirtyFrom, start / RowBytes);
+            dirtyTo = Math.Max(dirtyTo, (start + items.Length - 1) / RowBytes);
+        }
+
+        /// <summary>Uploads the rows that changed.</summary>
+        public void Flush()
+        {
+            if (dirtyTo < dirtyFrom)
+                return;
+
+            var count = dirtyTo - dirtyFrom + 1;
+            var rowsData = data.AsSpan(dirtyFrom * RowBytes, count * RowBytes).ToArray();
+            GL.BindTexture(TextureTarget.Texture2D, Handle);
+            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, dirtyFrom, FontTextureWidth, count, pixelFormat, pixelType, rowsData);
+            dirtyFrom = int.MaxValue;
+            dirtyTo = -1;
+        }
+
+        public void Dispose()
+        {
+            if (Handle != 0)
+                GL.DeleteTexture(Handle);
+            Handle = 0;
+        }
     }
 
     private struct TextureInfo
@@ -83,10 +153,15 @@ internal class Renderer : IRenderer, IDisposable
     // The part of the target the pass that is being drawn is in (see PassBuffer.Viewport)
     private ClipRect passViewport;
 
-    private int fontCurvesTextureHandle;
-    private int fontCurveIndicesTextureHandle;
-    private int fontBandEntriesTextureHandle;
-    private int fontShapeEntriesTextureHandle;
+    // The shapes of the vectors texts are drawn with, each vector in a range of each (see VectorStore)
+    private readonly VectorStore vectorStore = new();
+    private readonly Queue<VectorLifecycleCommand> vectorLifecycleCommands = [];
+
+    // Each curve takes 3 texels, each curve index and band entry 1, each shape entry 4
+    private readonly DataTexture curveTexture = new(SizedInternalFormat.Rg32f, PixelFormat.Rg, PixelType.Float, 2 * sizeof(float), 3);
+    private readonly DataTexture curveIndexTexture = new(SizedInternalFormat.R32i, PixelFormat.RedInteger, PixelType.Int, sizeof(int), 1);
+    private readonly DataTexture bandEntryTexture = new(SizedInternalFormat.Rg32i, PixelFormat.RgInteger, PixelType.Int, 2 * sizeof(int), 1);
+    private readonly DataTexture shapeEntryTexture = new(SizedInternalFormat.Rgba32ui, PixelFormat.RgbaInteger, PixelType.UnsignedInt, 4 * sizeof(uint), 4);
 
     private Vector2i currentFboSize;
     private int fboColorBufferHandle, fboDepthBufferHandle;
@@ -146,7 +221,6 @@ internal class Renderer : IRenderer, IDisposable
     private readonly Queue<TextLifecycleCommand> textLifecycleCommands = [];
     private readonly Queue<TextureLifecycleCommand> textureLifecycleCommands = [];
 
-    private bool fontBuffersDirty = true;
     
     private readonly ResourceMirror resources;
     private bool disposed;
@@ -283,8 +357,9 @@ internal class Renderer : IRenderer, IDisposable
 
         #endregion
         
-        // The mirror starts with everything that exists and hears of the rest as frames are drawn
-        resources.FontBuffersUpdated += OnFontBuffersUpdated;
+        // The mirror hears of a resource when a frame draws it (see ResourceMirror.Pull)
+        resources.Vectors.ItemInserted += OnVectorInserted;
+        resources.Vectors.ItemRemoved += OnVectorRemoved;
         resources.Meshes.ItemInserted += OnMeshInserted;
         resources.Meshes.ItemRemoved += OnMeshRemoved;
         resources.Textures.ItemInserted += OnTextureInserted;
@@ -302,7 +377,8 @@ internal class Renderer : IRenderer, IDisposable
 
         logger.LogInformation("Disposing OpenGL ES renderer");
         
-        resources.FontBuffersUpdated -= OnFontBuffersUpdated;
+        resources.Vectors.ItemInserted -= OnVectorInserted;
+        resources.Vectors.ItemRemoved -= OnVectorRemoved;
         resources.Meshes.ItemInserted -= OnMeshInserted;
         resources.Meshes.ItemRemoved -= OnMeshRemoved;
         resources.Textures.ItemInserted -= OnTextureInserted;
@@ -326,10 +402,10 @@ internal class Renderer : IRenderer, IDisposable
         foreach (var textureInfo in textureInfos.Where(x => x.HasValue).Select(x => x!.Value))
             GL.DeleteTexture(textureInfo.Handle);
 
-        GL.DeleteTexture(fontCurvesTextureHandle);
-        GL.DeleteTexture(fontCurveIndicesTextureHandle);
-        GL.DeleteTexture(fontBandEntriesTextureHandle);
-        GL.DeleteTexture(fontShapeEntriesTextureHandle);
+        curveTexture.Dispose();
+        curveIndexTexture.Dispose();
+        bandEntryTexture.Dispose();
+        shapeEntryTexture.Dispose();
 
         GL.DeleteRenderbuffer(fboColorBufferHandle);
         GL.DeleteRenderbuffer(fboDepthBufferHandle);
@@ -371,9 +447,14 @@ internal class Renderer : IRenderer, IDisposable
         passTextures.Clear();
     }
 
-    private void OnFontBuffersUpdated(object? sender, EventArgs e)
+    private void OnVectorInserted(object? sender, ObservableSparseSetEventArgs<VectorData> e)
     {
-        fontBuffersDirty = true;
+        vectorLifecycleCommands.Enqueue(new VectorLifecycleCommand(e.Id, LifecycleCommandType.Create, e.Item));
+    }
+
+    private void OnVectorRemoved(object? sender, ObservableSparseSetEventArgs<VectorData> e)
+    {
+        vectorLifecycleCommands.Enqueue(new VectorLifecycleCommand(e.Id, LifecycleCommandType.Destroy));
     }
 
     private void OnTextInserted(object? sender, ObservableSparseSetEventArgs<Text> e)
@@ -412,6 +493,7 @@ internal class Renderer : IRenderer, IDisposable
             return;
 
         resources.Apply(drawDataProvider.ResourceVersion);
+        resources.Pull(drawDataProvider, primitive.GlyphMeshHandle);
 
         var renderSize = surface.RenderSize;
 
@@ -592,16 +674,16 @@ internal class Renderer : IRenderer, IDisposable
         GL.BindSampler(3, 0);
 
         GL.ActiveTexture(TextureUnit.Texture0);
-        GL.BindTexture(TextureTarget.Texture2D, fontCurvesTextureHandle);
+        GL.BindTexture(TextureTarget.Texture2D, curveTexture.Handle);
 
         GL.ActiveTexture(TextureUnit.Texture1);
-        GL.BindTexture(TextureTarget.Texture2D, fontCurveIndicesTextureHandle);
+        GL.BindTexture(TextureTarget.Texture2D, curveIndexTexture.Handle);
 
         GL.ActiveTexture(TextureUnit.Texture2);
-        GL.BindTexture(TextureTarget.Texture2D, fontBandEntriesTextureHandle);
+        GL.BindTexture(TextureTarget.Texture2D, bandEntryTexture.Handle);
 
         GL.ActiveTexture(TextureUnit.Texture3);
-        GL.BindTexture(TextureTarget.Texture2D, fontShapeEntriesTextureHandle);
+        GL.BindTexture(TextureTarget.Texture2D, shapeEntryTexture.Handle);
 
         // Clear the screen. The target holds premultiplied colors, and so does what it is cleared to
         var clearColor = drawData.ClearColor;
@@ -991,7 +1073,7 @@ internal class Renderer : IRenderer, IDisposable
     {
         ref var textDrawItem = ref drawData.TextDrawItems[drawCommand.DrawId];
         ref var textInfo = ref textInfosSpan[textDrawItem.TextHandle.Id];
-        if (textInfo.GlyphCount == 0 || textInfo.Glyphs is not { } glyphs)
+        if (textInfo.GlyphCount == 0 || textInfo.Glyphs is not { } glyphs || textInfo.ShapeEntries is not { } shapeEntries)
             return count;
 
         if (count + glyphs.Length > drawItems.Length)
@@ -1015,7 +1097,7 @@ internal class Renderer : IRenderer, IDisposable
             item.Fog = default;
             item.UvRect = new Vector4(glyph.Transform.M31, glyph.Transform.M32, 0f, 0f);
             item.GradientScale = 1f;
-            item.TextureSlotIndex = glyph.ShapeEntryIndex;
+            item.TextureSlotIndex = shapeEntries[i];
             item.GradientMode = 0;
             item.TextureFlags = GpuDrawItem.GlyphFlag;
             item.ClipMin = clipMin;
@@ -1086,7 +1168,7 @@ internal class Renderer : IRenderer, IDisposable
     {
         UpdateMeshData();
         UpdateTextureData();
-        UpdateFontData();
+        UpdateVectorData();
         UpdateTextData();
         UpdateFboData(size);
     }
@@ -1304,110 +1386,28 @@ internal class Renderer : IRenderer, IDisposable
         return false;
     }
 
-    private void UpdateFontData()
+    // Places the vectors that are new in the textures of shapes, and gives back the ranges of the ones that went (before the texts, which name their shapes)
+    private void UpdateVectorData()
     {
-        if (!fontBuffersDirty)
+        if (vectorLifecycleCommands.Count == 0)
             return;
-        
-        fontBuffersDirty = false;
-        
-        if (fontCurvesTextureHandle != 0)
-        {
-            GL.DeleteTexture(fontCurvesTextureHandle);
-            fontCurvesTextureHandle = 0;
-        }
-        
-        if (resources.FontCurves.Length > 0)
-        {
-            fontCurvesTextureHandle = GL.GenTexture();
-            GL.BindTexture(TextureTarget.Texture2D, fontCurvesTextureHandle);
-            
-            // each curve takes exactly 3 texels
-            var texWidth = FontTextureWidth;
-            var texHeight = (resources.FontCurves.Length * 3 + FontTextureWidth - 1) / FontTextureWidth; // Round up division
-            GL.TexStorage2D(TextureTarget.Texture2D, 1, SizedInternalFormat.Rg32f, texWidth, texHeight);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
 
-            var bufSize = texWidth * texHeight * 2 * sizeof(float);
-            var buf = new byte[bufSize];
-            var fontCurvesSpan = MemoryMarshal.AsBytes(resources.FontCurves);
-            fontCurvesSpan.CopyTo(buf);
-            
-            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, texWidth, texHeight, PixelFormat.Rg, PixelType.Float, buf); 
-        }
-        
-        if (fontCurveIndicesTextureHandle != 0)
+        while (vectorLifecycleCommands.TryDequeue(out var command))
         {
-            GL.DeleteTexture(fontCurveIndicesTextureHandle);
-            fontCurveIndicesTextureHandle = 0;
-        }
+            if (command.Type == LifecycleCommandType.Destroy)
+            {
+                vectorStore.Free(command.Id);
+                continue;
+            }
 
-        if (resources.FontCurveIndices.Length > 0)
-        {
-            fontCurveIndicesTextureHandle = GL.GenTexture();
-            GL.BindTexture(TextureTarget.Texture2D, fontCurveIndicesTextureHandle);
+            var vector = command.Data;
+            Debug.Assert(vector != null);
+            var placed = vectorStore.Place(command.Id, vector);
 
-            // each curve index takes exactly 1 texel
-            var texWidth = FontTextureWidth;
-            var texHeight = (resources.FontCurveIndices.Length + FontTextureWidth - 1) / FontTextureWidth; // Round up division
-            GL.TexStorage2D(TextureTarget.Texture2D, 1, SizedInternalFormat.R32i, texWidth, texHeight);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
-            
-            var bufSize = texWidth * texHeight * sizeof(int);
-            var buf = new byte[bufSize];
-            var fontCurveIndicesSpan = MemoryMarshal.AsBytes(resources.FontCurveIndices);
-            fontCurveIndicesSpan.CopyTo(buf);
-            
-            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, texWidth, texHeight, PixelFormat.RedInteger, PixelType.Int, buf);
-        }
-        
-        if (fontBandEntriesTextureHandle != 0)
-        {
-            GL.DeleteTexture(fontBandEntriesTextureHandle);
-            fontBandEntriesTextureHandle = 0;
-        }
-        
-        if (resources.FontBandEntries.Length > 0)
-        {
-            fontBandEntriesTextureHandle = GL.GenTexture();
-            GL.BindTexture(TextureTarget.Texture2D, fontBandEntriesTextureHandle);
-            
-            // each band entry takes exactly 1 texel
-            var texWidth = FontTextureWidth;
-            var texHeight = (resources.FontBandEntries.Length + FontTextureWidth - 1) / FontTextureWidth; // Round up division
-            GL.TexStorage2D(TextureTarget.Texture2D, 1, SizedInternalFormat.Rg32i, texWidth, texHeight);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
-            
-            var bufSize = texWidth * texHeight * 2 * sizeof(int);
-            var buf = new byte[bufSize];
-            var fontBandEntriesSpan = MemoryMarshal.AsBytes(resources.FontBandEntries);
-            fontBandEntriesSpan.CopyTo(buf);
-            
-            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, texWidth, texHeight, PixelFormat.RgInteger, PixelType.Int, buf);
-        }
-        
-        if (fontShapeEntriesTextureHandle != 0)
-        {
-            GL.DeleteTexture(fontShapeEntriesTextureHandle);
-            fontShapeEntriesTextureHandle = 0;
-        }
-
-        if (resources.FontShapeEntries.Length > 0)
-        {
-            fontShapeEntriesTextureHandle = GL.GenTexture();
-            GL.BindTexture(TextureTarget.Texture2D, fontShapeEntriesTextureHandle);
-
-            // each shape entry takes exactly 4 texel
-            var texWidth = FontTextureWidth;
-            var texHeight = (resources.FontShapeEntries.Length * 4 + FontTextureWidth - 1) / FontTextureWidth; // Round up division
-            GL.TexStorage2D(TextureTarget.Texture2D, 1, SizedInternalFormat.Rgba32ui, texWidth, texHeight);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
-            GL.TexParameteri(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
-            
-            var gpuShapeEntries = resources.FontShapeEntries.Select(x => new GpuShapeEntry
+            curveTexture.Write(vectorStore.Capacity(VectorBuffer.Curves), placed.CurveOffset, MemoryMarshal.AsBytes(placed.Curves.AsSpan()));
+            curveIndexTexture.Write(vectorStore.Capacity(VectorBuffer.CurveIndices), placed.CurveIndexOffset, MemoryMarshal.AsBytes(placed.CurveIndices.AsSpan()));
+            bandEntryTexture.Write(vectorStore.Capacity(VectorBuffer.BandEntries), placed.BandEntryOffset, MemoryMarshal.AsBytes(placed.BandEntries.AsSpan()));
+            var shapes = placed.ShapeEntries.Select((x, i) => new GpuShapeEntry
             {
                 HorizontalBandEntryBaseIndex = x.HorizontalBandEntryBaseIndex,
                 HorizontalBandEntryCount = x.HorizontalBandEntryCount,
@@ -1419,23 +1419,16 @@ internal class Renderer : IRenderer, IDisposable
                 VerticalBandOffset = x.VerticalBandOffset,
                 Min = x.Min,
                 Max = x.Max,
-                Color = x.Color
+                Color = x.Color,
+                Flags = placed.Fills[i] == ShapeFill.EvenOdd ? 1u : 0u
             }).ToArray();
-            
-            var bufSize = texWidth * texHeight * 4 * sizeof(uint);
-            var buf = new byte[bufSize];
-            var fontShapeEntriesSpan = MemoryMarshal.AsBytes(gpuShapeEntries);
-            fontShapeEntriesSpan.CopyTo(buf);
-            
-            GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, texWidth, texHeight, PixelFormat.RgbaInteger, PixelType.UnsignedInt, buf);
+            shapeEntryTexture.Write(vectorStore.Capacity(VectorBuffer.ShapeEntries), placed.ShapeEntryOffset, MemoryMarshal.AsBytes(shapes.AsSpan()));
         }
 
-        logger.LogInformation(
-            "Font buffers updated, registered {Curves} curves, {CurveIndices} curve indices, {Bands} band entries, {Shapes} shape entries",
-            resources.FontCurves.Length,
-            resources.FontCurveIndices.Length,
-            resources.FontBandEntries.Length,
-            resources.FontShapeEntries.Length);
+        curveTexture.Flush();
+        curveIndexTexture.Flush();
+        bandEntryTexture.Flush();
+        shapeEntryTexture.Flush();
     }
 
     private void UpdateTextData()
@@ -1453,7 +1446,8 @@ internal class Renderer : IRenderer, IDisposable
                     textInfos[command.Id] = new TextInfo
                     {
                         GlyphCount = renderGlyphs.Length,
-                        Glyphs = renderGlyphs
+                        Glyphs = renderGlyphs,
+                        ShapeEntries = renderGlyphs.Select(x => vectorStore.ShapeEntryIndex(x)).ToArray()
                     };
                     break;
                 }

@@ -7,14 +7,14 @@ using Tmpx.Common;
 
 namespace Ralsei.Rendering.Common;
 
-/// <summary>The resources frames draw, kept as data with no queue of requests: a creation or destruction takes effect at once, is numbered (<see cref="Version"/>) and posted to every renderer's <see cref="ResourceMirror"/>, which makes it in its own context when it draws a frame submitted after it. So one factory can serve any number of windows.</summary>
+/// <summary>The resources frames draw (meshes, textures, vectors and texts), kept as data with no queue of requests: a creation or destruction takes effect at once, is numbered (<see cref="Version"/>) and posted to every renderer's <see cref="ResourceMirror"/>, which makes it in its own context if and when it draws a frame, submitted after it, that uses it. So one factory can serve any number of windows.</summary>
 public class RenderingFactory(ILogger<RenderingFactory> logger) : IRenderingFactory
 {
     private readonly Lock gate = new();
     private readonly SparseSet<Mesh> meshes = new();
     private readonly SparseSet<Texture> textures = new();
     private readonly SparseSet<Text> texts = new();
-    private FontBuffers fontBuffers = FontBuffers.Empty;
+    private readonly SparseSet<VectorData> vectors = new();
 
     // Replaced, never changed
     private ResourceMirror[] mirrors = [];
@@ -22,22 +22,22 @@ public class RenderingFactory(ILogger<RenderingFactory> logger) : IRenderingFact
 
     public long Version => Volatile.Read(ref version);
 
-    /// <summary>Makes the mirror of a renderer: it gets everything that exists, and every change from now on.</summary>
+    /// <summary>Makes the mirror of a renderer: it knows of everything that exists, and every change from now on, and hands the renderer only what its frames draw (see <see cref="ResourceMirror"/>).</summary>
     public ResourceMirror CreateMirror()
     {
         lock (gate)
         {
             var mirror = new ResourceMirror(this);
 
-            // Version 0 is before every frame
+            // What exists is noted as data (the factory's own objects, nothing is copied or made) before the mirror is given out
             foreach (var (id, mesh) in meshes)
-                mirror.Post(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.MeshCreated, id, mesh));
+                mirror.Seed(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.MeshCreated, id, mesh));
             foreach (var (id, texture) in textures)
-                mirror.Post(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.TextureCreated, id, texture));
+                mirror.Seed(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.TextureCreated, id, texture));
+            foreach (var (id, vector) in vectors)
+                mirror.Seed(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.VectorCreated, id, vector));
             foreach (var (id, text) in texts)
-                mirror.Post(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.TextCreated, id, text));
-            if (!ReferenceEquals(fontBuffers, FontBuffers.Empty))
-                mirror.Post(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.FontBuffers, 0, fontBuffers));
+                mirror.Seed(new ResourceMirror.Change(0, ResourceMirror.ChangeKind.TextCreated, id, text));
 
             mirrors = [.. mirrors, mirror];
             return mirror;
@@ -105,17 +105,33 @@ public class RenderingFactory(ILogger<RenderingFactory> logger) : IRenderingFact
         }
     }
 
-    public void SetFontBuffers(
+    public VectorHandle CreateVector(
         ReadOnlySpan<QuadraticCurve> curves,
         ReadOnlySpan<int> curveIndices,
         ReadOnlySpan<BandEntry> bandEntries,
-        ReadOnlySpan<ShapeEntry> shapeEntries)
+        ReadOnlySpan<ShapeEntry> shapeEntries,
+        ReadOnlySpan<ShapeFill> fills = default)
     {
-        var buffers = new FontBuffers(curves.ToArray(), curveIndices.ToArray(), bandEntries.ToArray(), shapeEntries.ToArray());
+        var vector = new VectorData(curves.ToArray(), curveIndices.ToArray(), bandEntries.ToArray(), shapeEntries.ToArray(), fills.ToArray());
         lock (gate)
         {
-            fontBuffers = buffers;
-            Publish(ResourceMirror.ChangeKind.FontBuffers, 0, buffers);
+            var id = vectors.Insert(vector);
+            Publish(ResourceMirror.ChangeKind.VectorCreated, id, vector);
+            return new VectorHandle(id);
+        }
+    }
+
+    public void DestroyVector(VectorHandle handle)
+    {
+        lock (gate)
+        {
+            if (!vectors.Remove(handle.Id, out var vector))
+            {
+                logger.LogError("Invalid vector handle '{Id}'", handle.Id);
+                return;
+            }
+
+            Publish(ResourceMirror.ChangeKind.VectorDestroyed, handle.Id, vector);
         }
     }
 
@@ -125,7 +141,8 @@ public class RenderingFactory(ILogger<RenderingFactory> logger) : IRenderingFact
         {
             Transform = x.Transform,
             Color = x.Color,
-            ShapeEntryIndex = x.ShapeEntryIndex,
+            VectorId = x.ShapeIndex >= 0 ? x.Vector.Id : -1,
+            ShapeIndex = x.ShapeIndex,
         }).ToArray();
         var text = new Text(renderGlyphs);
         lock (gate)

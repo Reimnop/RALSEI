@@ -14,7 +14,10 @@ struct ShapeEntry {
     vec2 min;
     vec2 max;
     uint color;
+    uint flags;     // SHAPE_EVEN_ODD: filled by the even-odd rule (otherwise nonzero)
 };
+
+const uint SHAPE_EVEN_ODD = 1u;
 
 struct QuadraticCurve {
     vec2 p0;

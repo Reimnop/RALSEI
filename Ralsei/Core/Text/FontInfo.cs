@@ -1,14 +1,15 @@
+using Ralsei.Rendering.Handle;
 using Tmpx.Common;
 using Tmpx.Shaping;
 
 namespace Ralsei.Core.Text;
 
-public class FontInfo(string name, FontStyle style, Font font, int globalShapeEntryBase)
+public class FontInfo(string name, FontStyle style, Font font, VectorHandle vector)
 {
     public string Name => name;
     public FontStyle Style => style;
     public Font Font => font;
-    
-    /// <summary>Offset into the global ShapeEntries buffer where this font's entries begin; shaper-emitted local indices are offset by it before going into <see cref="ShapedTextGlyph.ShapeEntryIndex"/>.</summary>
-    public int GlobalShapeEntryBase => globalShapeEntryBase;
+
+    /// <summary>The font's glyphs as a vector: the shaper's index of a glyph is the index of its shape in it (see <see cref="ShapedTextGlyph"/>).</summary>
+    public VectorHandle Vector => vector;
 }

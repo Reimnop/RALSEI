@@ -21,6 +21,7 @@
   <Project Path="Ralsei.Mathematics/Ralsei.Mathematics.csproj" />
   <Project Path="Ralsei.Redist/Ralsei.Redist.csproj" />
   <Project Path="Ralsei.Rendering.Common/Ralsei.Rendering.Common.csproj" />
+  <Project Path="Ralsei.Rendering.Common.Tests/Ralsei.Rendering.Common.Tests.csproj" />
   <Project Path="Ralsei.Rendering.OpenGL/Ralsei.Rendering.OpenGL.csproj" />
   <Project Path="Ralsei.Rendering.OpenGLES/Ralsei.Rendering.OpenGLES.csproj" />
   <Project Path="Ralsei.Rendering.Vulkan/Ralsei.Rendering.Vulkan.csproj" />

@@ -51,6 +51,12 @@ vec2 solveVert(vec2 p0, vec2 p1, vec2 p2) {
         (ay * t2 - 2.0 * by) * t2 + p0.y);
 }
 
+// A count of crossings by the even-odd rule: odd is inside and even outside. The count is fractional near an edge (that is the
+// anti-aliasing), so it is folded, as a triangle wave, rather than rounded: 1 and 3 are 1, 0 and 2 are 0, and 1.5 is half way.
+float evenOdd(float crossings) {
+    return 1.0 - abs(1.0 - mod(abs(crossings), 2.0));
+}
+
 float calcCoverage(float xcov, float ycov, float xwgt, float ywgt) {
     float coverage = max(
         abs(xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0/65536.0),
@@ -121,6 +127,12 @@ vec4 evaluateGlyph(int shapeIndex, vec2 texCoord) {
                 ywgt = max(ywgt, clamp(1.0 - abs(r.y) * 2.0, 0.0, 1.0));
             }
         }
+    }
+
+    // The sums are of crossings with their directions, so nonzero takes them as they are and even-odd folds them
+    if ((shapeEntry.flags & SHAPE_EVEN_ODD) != 0u) {
+        xcov = evenOdd(xcov);
+        ycov = evenOdd(ycov);
     }
 
     float coverage = calcCoverage(xcov, ycov, xwgt, ywgt);

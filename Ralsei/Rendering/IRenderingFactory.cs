@@ -5,7 +5,7 @@ using Tmpx.Common;
 
 namespace Ralsei.Rendering;
 
-/// <summary>Makes the resources frames draw: meshes, textures, texts and font buffers. Safe from any thread, never waits for a render thread, and has no request queue: a handle is given at once and any later-submitted frame can draw it. Every renderer mirrors the resources in its own context, so one factory serves many windows (each with its own <see cref="IFrameQueue"/>).</summary>
+/// <summary>Makes the resources frames draw: meshes, textures, vectors and texts. Safe from any thread, never waits for a render thread, and has no request queue: a handle is given at once and any later-submitted frame can draw it. Every renderer mirrors the resources in its own context, so one factory serves many windows (each with its own <see cref="IFrameQueue"/>).</summary>
 public interface IRenderingFactory
 {
     /// <summary>The number of the latest change. A frame is stamped with it on submit and drawn with the changes up to it, so a resource destroyed after submission is still there for that frame.</summary>
@@ -25,12 +25,22 @@ public interface IRenderingFactory
     /// <summary>Destroys a texture. Frames submitted before this call can still draw it.</summary>
     void DestroyTexture(TextureHandle handle);
 
-    /// <summary>Replaces the global font buffers. The data is copied, so the spans only need to be valid for this call.</summary>
-    void SetFontBuffers(
+    /// <summary>
+    /// Makes a vector: shapes of quadratic curves sorted into bands, as a <c>.tmpx</c> font has its glyphs (see <see cref="VectorBuilder"/> to make
+    /// them from outlines). The indices in the data are the vector's own (a band's curve indices into <paramref name="curveIndices"/>, a shape's
+    /// bands into <paramref name="bandEntries"/>); <paramref name="fills"/> is the rule each shape is filled by, nonzero
+    /// for one it does not reach. Each renderer places the vector in its buffers when it first draws a text that uses it. The data
+    /// is copied, so the spans only need to be valid for this call.
+    /// </summary>
+    VectorHandle CreateVector(
         ReadOnlySpan<QuadraticCurve> curves,
         ReadOnlySpan<int> curveIndices,
         ReadOnlySpan<BandEntry> bandEntries,
-        ReadOnlySpan<ShapeEntry> shapeEntries);
+        ReadOnlySpan<ShapeEntry> shapeEntries,
+        ReadOnlySpan<ShapeFill> fills = default);
+
+    /// <summary>Destroys a vector. Frames submitted before this call can still draw it; texts that use it are to be destroyed with it.</summary>
+    void DestroyVector(VectorHandle handle);
 
     /// <summary>Makes a text. The glyphs are copied, so <paramref name="richText"/> can be changed afterwards.</summary>
     TextHandle CreateText(ShapedRichText richText);

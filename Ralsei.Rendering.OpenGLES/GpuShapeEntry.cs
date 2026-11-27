@@ -1,4 +1,4 @@
-﻿using System.Numerics;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Tmpx.Common;
 
@@ -23,4 +23,6 @@ internal struct GpuShapeEntry
     public Vector2 Max; // 40 - 48
     
     public Color Color; // 48 - 52
+
+    public uint Flags; // 52 - 56: 1 = filled by the even-odd rule
 }

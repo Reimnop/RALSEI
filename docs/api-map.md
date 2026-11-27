@@ -98,7 +98,7 @@ host.Run(provider);
    - An `IFrameScene` builds the frame itself with `IFrameQueue.RequestFrameBuffer(...)` and `SubmitFrame(...)`, inside `Submit(frames, targetSize)`.
    - Any other scene is drawn into `ICanvas`, and `Canvas.Submit(...)` turns the recorded calls into a frame.
 
-**Render thread** (one per window): loops on `IFrameQueue.WaitForWork(...)` and `FlushFrame(IRenderer)`. `FlushFrame` takes the next submitted frame and draws it with the renderer. The renderer first applies, to its own mirror of the resources, every change up to the version the frame was stamped with (`ResourceMirror.Apply`), so it makes the meshes, textures and texts in its own graphics context on its own thread.
+**Render thread** (one per window): loops on `IFrameQueue.WaitForWork(...)` and `FlushFrame(IRenderer)`. `FlushFrame` takes the next submitted frame and draws it with the renderer. The renderer first applies, to its own mirror of the resources, every change up to the version the frame was stamped with (`ResourceMirror.Apply`), then pulls what the frame draws (`ResourceMirror.Pull`), so it makes only the meshes, textures and texts its frames use, in its own graphics context on its own thread.
 
 Resources are created and destroyed from any thread and take effect at once: the handle is returned synchronously and can be put in a draw item right away. Every creation or destruction gets the next number (`IRenderingFactory.Version`), and `SubmitFrame` stamps the frame with the number at that moment. A renderer applies the changes numbered up to a frame's stamp, then draws it, so a destroy never reaches a frame that was submitted before it, and a frame never uses a resource that was made after it.
 
@@ -190,14 +190,14 @@ Namespaces `Ralsei.Core.Text` and `Ralsei.Core.Service`. Text is shaped on the C
 
 | Type | Members |
 |---|---|
-| `FontService : IDisposable, IFontResolver` | Ctor `(ResourceLoader, IRenderingFactory)`. `Shaper`, `AddFont(path, FontStyle)` (a `.tmpx` file from a resource source; uploads glyphs again), `AddFallbackChain(name, families)`, `GetFallbackNames(family)`, `GetFontChain(family, style)`, `GetGlobalShapeEntryBase(IFont)`, `Dispose()`. |
+| `FontService : IDisposable, IFontResolver` | Ctor `(ResourceLoader, IRenderingFactory)`. `Shaper`, `AddFont(path, FontStyle)` (a `.tmpx` file from a resource source; its glyphs become a vector of their own), `AddFallbackChain(name, families)`, `GetFallbackNames(family)`, `GetFontChain(family, style)` → `(IFont, VectorHandle)` list, `GetVector(IFont)`, `TryGetGlyphBounds(VectorHandle, shapeIndex, out min, out max)`, `Dispose()` (destroys the fonts' vectors). |
 | Sprites | Text can hold `<sprite=3>`, `<sprite name="x">` and `<sprite="asset" name="x">` (see `Tmpx/README.md`). They are found through the fallback chains like glyphs; `FontService` adds the `Sprites` font to the end of each of its own chains. |
 | Default font | Text with no font set is drawn with `NotoMono` (Noto Mono, 0.1 em tighter per character, bold from Noto Sans Bold, following a TextMeshPro font asset). `FontService` aliases `NotoMono` bold to `NotoSans-Bold`, and a font's `Metrics.SpacingOffset` is applied by the shaper. |
 | `TextShaper(FontService)` | `ShapedRichText ShapeText(text, defaultFontName, horizontalAlignment, verticalAlignment)` and an overload that fills a given `ShapedRichText`. |
 | `TextShaperExtension` | `ShapeText(this TextShaper, string text, Vector2 origin)` |
 | `ShapedRichText` | `List<ShapedTextGlyph> Glyphs` |
-| `ShapedTextGlyph` (struct) | `Transform`, `Color`, `ShapeEntryIndex` (index into the renderer's global shape buffer; -1 is a mark rectangle). |
-| `FontInfo` | `Name`, `Style`, `Font`, `GlobalShapeEntryBase`. |
+| `ShapedTextGlyph` (struct) | `Transform`, `Color`, `Vector` (`VectorHandle`), `ShapeIndex` (the shape in that vector; -1 is a mark rectangle). `ShapedTextGlyph.Mark(transform, color)`. A glyph of a font is a shape of the font's vector; a text can place shapes of any vector. |
+| `FontInfo` | `Name`, `Style`, `Font`, `Vector` (the font's glyphs as a vector). |
 
 ### 4.7 Rendering abstraction
 
@@ -207,7 +207,9 @@ Namespace `Ralsei.Rendering` (and `.Data`, `.Handle`). This is what a renderer i
 
 | Type | Members |
 |---|---|
-| `IRenderingFactory` | The GPU resources of the app, and nothing else: safe to call from any thread, takes effect at once, never blocks on a render thread, and one instance serves every window. `long Version`. `CreateMesh(vertices, indices)` → `MeshHandle`, `DestroyMesh`, `CreateTexture(w, h, rgba8, TextureSampling)` → `TextureHandle`, `DestroyTexture`, `SetFontBuffers(curves, curveIndices, bandEntries, shapeEntries)`, `CreateText(ShapedRichText)` → `TextHandle`, `DestroyText`. |
+| `IRenderingFactory` | The GPU resources of the app, and nothing else: safe to call from any thread, takes effect at once, never blocks on a render thread, and one instance serves every window. `long Version`. `CreateMesh(vertices, indices)` → `MeshHandle`, `DestroyMesh`, `CreateTexture(w, h, rgba8, TextureSampling)` → `TextureHandle`, `DestroyTexture`, `CreateVector(curves, curveIndices, bandEntries, shapeEntries, fills?)` → `VectorHandle` (shapes the GPU fills from their curves, each by its `ShapeFill` (nonzero if not given), with indices of the vector's own; each renderer places it in its buffers when it first draws a text that uses it), `DestroyVector`, `CreateText(ShapedRichText)` → `TextHandle`, `DestroyText`. |
+| `VectorBuilder` | Makes a vector's data from outlines: `AddShape(curves, color?, bandCount, fill)` → shape index (sorts the curves into bands, as fonts are), `Line(a, b)`, `Quadratic(a, c, b)`, `Curves`/`CurveIndices`/`BandEntries`/`ShapeEntries`/`Fills`, `Clear()`, `Create(IRenderingFactory)` → `VectorHandle`. |
+| `ShapeFill` (enum) | `NonZero` (fonts; overlapping parts add up), `EvenOdd` (odd crossings are inside). The GPU folds the crossing count for even-odd, so its edges are anti-aliased the same. |
 | `IFrameQueue` | The frames of one window, between the main thread and its render thread. `FreeFrameCount`, `QueuedFrameCount`, `WaitForFreeFrame(ms)`, `WaitForWork(ms)`, `RequestFrameBuffer(ReadOnlySpan<PassSize>)`, `SubmitFrame(FrameBuffer)` (stamps it with `IRenderingFactory.Version`), `FlushFrame(IRenderer)` (render thread; draws the next frame, false if none). |
 | `FrameQueueExtensions` | `RequestFrameBuffer(drawCommandCount, meshCount, textCount)` for a one-pass frame. |
 | `IRenderer` | `ProcessFrame(IDrawDataProvider)`. Implemented by the three backends and `RecordingRenderer`. |
@@ -296,10 +298,11 @@ For renderer authors; apps normally only call `UseSharedShaders()`.
 | Type | Role |
 |---|---|
 | `RalseiBuilderExtension.UseSharedShaders(this RalseiBuilder)` | Makes the shared GLSL available. |
-| `RenderingFactory(ILogger<RenderingFactory>) : IRenderingFactory` | The concrete factory every backend uses: thread-safe CPU-side tables of the meshes, textures, texts and font buffers behind a lock. `CreateMirror()` makes the `ResourceMirror` of a renderer. |
-| `ResourceMirror : IDisposable` | What one renderer sees of the resources. `Meshes`, `Textures`, `Texts` (`ResourceEvents<T>` with `ItemInserted`/`ItemRemoved`), `FontCurves`, `FontCurveIndices`, `FontBandEntries`, `FontShapeEntries`, event `FontBuffersUpdated`, and `Apply(long version)`, called on the render thread before each frame. A new mirror starts with everything that exists (version 0). |
+| `RenderingFactory(ILogger<RenderingFactory>) : IRenderingFactory` | The concrete factory every backend uses: thread-safe CPU-side tables of the meshes, textures, vectors and texts behind a lock. `CreateMirror()` makes the `ResourceMirror` of a renderer. |
+| `ResourceMirror : IDisposable` | What one renderer sees of the resources, lazily. `Apply(long version)`, called on the render thread before each frame, only notes what exists as of that version; `Pull(IDrawDataProvider frame, MeshHandle? textMesh)` then hands the renderer what the frame draws and it has not got yet: `Meshes`, `Textures`, `Texts` and `Vectors` (`ResourceEvents<T>` with `ItemInserted`, once per resource it needs, and `ItemRemoved`, only for one it was given; `Get(id)`); a text's vectors are raised before the text, and `textMesh` when the frame draws text. A new mirror knows of everything that exists (version 0), but makes nothing until it is needed. |
 | `FrameQueue(IRenderingFactory) : IFrameQueue` | The per-window frame queue; the pool of frame buffers and the stamping. |
-| `FontBuffers` | The four font arrays, replaced as a whole. |
+| `VectorData` | A vector's four arrays, with its own indices, and `Fills` (one for each shape). |
+| `VectorStore(initialCapacity)` | Where a renderer's vectors are in its four buffers of shapes, as meshes are in its vertex and index buffers: `Place(id, VectorData)` → `VectorPlacement` (offsets, the data rebased to them, and each shape's fill rule, which goes into the GPU entry's flags), `Free(id)`, `Capacity(VectorBuffer)` (what to grow a buffer to, keeping its contents), `ShapeEntryIndex(vectorId, shapeIndex)` / `ShapeEntryIndex(RenderGlyph)` (-1 for a mark or a vector it has not got). |
 | `ShaderLoader` | `ForOpenGL(ResourceLoader, defines)`, `ForOpenGLES(...)`, `Load(name)` → `GlslPreprocessorResult`, `DescribeSourceFiles(result)`. |
 | `RecordingRenderer : IRenderer` | Draws nothing and records frames, for tests and tools. `Frames`, `Last`. With `RecordedFrame(FinalPostProcessingState, Passes)` and `RecordedPass(ViewMatrix, PostProcessingState, ClearColor, Opacity, DrawCommands, MeshDrawItems, TextDrawItems, Viewport)`. |
 | `TexturePager`, `TexturePage` | For backends without bindless textures: divides a pass's draw commands into pages that share a few textures. `Plan(...)`, `Pages`, `SlotOf(commandIndex)`, `TexturesOf(page)`, `TextureOf(...)`. |
@@ -386,7 +389,7 @@ These come from `Tmpx` and show up in `Ralsei` signatures, so a caller needs the
 |---|---|
 | `FontStyle`, `TextHorizontalAlignment`, `TextVerticalAlignment` | `FontService.AddFont`, `TextShaper.ShapeText` |
 | `Shaper`, `IFont`, `IFontResolver`, `Font` | `FontService` |
-| `QuadraticCurve`, `BandEntry`, `ShapeEntry` (`Tmpx.Common`) | `IRenderingFactory.SetFontBuffers`, `ResourceMirror.Font*` |
+| `QuadraticCurve`, `BandEntry`, `ShapeEntry` (`Tmpx.Common`) | `IRenderingFactory.CreateVector`, `VectorBuilder`, `VectorStore` |
 
 Also: `Microsoft.Extensions.DependencyInjection` (`IServiceCollection`, `IServiceProvider`), `Microsoft.Extensions.Logging` (`ILogger<T>`), and `System.Numerics` (`Vector2`, `Matrix3x2`) are part of the signatures throughout.
 
@@ -405,5 +408,5 @@ Also: `Microsoft.Extensions.DependencyInjection` (`IServiceCollection`, `IServic
 **A renderer**:
 
 1. Implement `IRenderer.ProcessFrame(IDrawDataProvider)`. Draw the passes in order, layer them using each pass's `Opacity` and `Viewport`, and run each pass's `PostProcessingState` and then `FinalPostProcessingState`.
-2. Make a `ResourceMirror` with `RenderingFactory.CreateMirror()`, create and destroy GPU resources from its `Meshes`, `Textures` and `Texts` events and its `Font*` buffers on the render thread, and call `Apply(frame.ResourceVersion)` before drawing each frame. Dispose it with the renderer.
+2. Make a `ResourceMirror` with `RenderingFactory.CreateMirror()`, create and destroy GPU resources from its `Meshes`, `Textures` and `Texts` events and its `Font*` buffers on the render thread, and call `Apply(frame.ResourceVersion)` then `Pull(frame, glyphMesh)` before drawing each frame (a resource is only made once a frame draws it). Dispose it with the renderer.
 3. Provide a `Use…Renderer` extension that registers `RenderingFactory` (and `IRenderingFactory` as an alias of it), `IFrameQueue`, `IRenderer` and its shaders.

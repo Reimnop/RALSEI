@@ -35,19 +35,15 @@ public class TextShaper(FontService fontService)
         var emToWorld = Matrix3x2.CreateScale(WorldUnitsPerEm);
 
         fontService.Shaper.Shape(tokens, horizontalAlignment, verticalAlignment, defaultFontName,
-            (transform, color, font, localShapeEntryIndex) =>
+            (transform, color, font, shapeIndex) =>
             {
-                var globalShapeEntryIndex = localShapeEntryIndex;
-                if (font is not null && localShapeEntryIndex >= 0)
-                {
-                    var base_ = fontService.GetGlobalShapeEntryBase(font);
-                    globalShapeEntryIndex = base_ + localShapeEntryIndex;
-                }
-
+                // A glyph is a shape of its font's vector; a mark rectangle (-1) is of none
+                var vector = font is not null && shapeIndex >= 0 ? fontService.GetVector(font) : default;
                 output.Glyphs.Add(new ShapedTextGlyph(
                     transform * emToWorld,
                     ToColorRgba(color),
-                    globalShapeEntryIndex));
+                    vector,
+                    shapeIndex >= 0 ? shapeIndex : -1));
             });
     }
 

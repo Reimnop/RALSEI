@@ -64,7 +64,8 @@ ShapeEntry getShapeEntry(int index) {
         uintBitsToFloat(se1.w),
         uintBitsToFloat(se2.xy),
         uintBitsToFloat(se2.zw),
-        se3.x);
+        se3.x,
+        se3.y);
 }
 
 #define RALSEI_FETCH_SHAPE_ENTRY(i) getShapeEntry(i)
